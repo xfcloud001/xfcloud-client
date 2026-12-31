@@ -69,7 +69,7 @@ export function recoverInterruptedUpdate(dataDir, logger = () => {}) {
   try {
     const backupDir = marker.backupDir ? resolve(marker.backupDir) : "";
     if (backupDir && existsSync(backupDir)) {
-      restoreBackup(backupDir, marker.addedFiles || []);
+      restoreBackup(backupDir, marker.addedFiles || [], marker.rootDir || undefined);
       logger(`interrupted update recovered: restored backup ${marker.backupDirName || ""}`);
     } else {
       logger("interrupted update recovered: no backup left, marker cleared");
@@ -108,13 +108,14 @@ export function readUpdateResult(dataDir) {
   return readJsonSafe(join(dataDir, RESULT_FILE));
 }
 
-function restoreBackup(backupDir, addedFiles) {
+function restoreBackup(backupDir, addedFiles, rootDir) {
   const manifest = readJsonSafe(join(backupDir, "manifest.json")) || {
     replaced: [],
     added: addedFiles || [],
   };
-  // backupDir = <rootDir>/data/<role>/_backup_xxx，向上三级即项目根目录。
-  const rootDir = resolve(backupDir, "..", "..", "..");
+  // 0.10.6.0 fix：回滚根目录必须由调用方传入（website 的 data 目录是 <root>/data 而非 <root>/data/<role>，
+  // 之前统一向上三级会算成 "/" 导致回滚 mkdir '/shared' 失败并掩盖真实错误）。
+  if (!rootDir) rootDir = resolve(backupDir, "..", "..", "..");
   for (const relative of manifest.replaced || []) {
     const source = join(backupDir, relative);
     if (!existsSync(source)) continue;
@@ -225,6 +226,8 @@ export async function applyUpdateAndRestart({
     startedAt: new Date().toISOString(),
     backupDir,
     backupDirName,
+    // 0.10.6.0：记录项目根目录，恢复/回滚时不再靠 backupDir 层级推导。
+    rootDir,
     addedFiles: manifest.added,
     pid: process.pid,
   };
@@ -247,7 +250,7 @@ export async function applyUpdateAndRestart({
       }
     }
   } catch (error) {
-    restoreBackup(backupDir, manifest.added);
+    restoreBackup(backupDir, manifest.added, rootDir);
     rmSync(markerFile(dataDir), { force: true });
     throw new Error(`应用更新失败（已回滚）: ${error.message}`);
   } finally {
@@ -416,7 +419,7 @@ const WATCHDOG_SOURCE = [
   "    log('rollback skipped: backup directory missing');",
   "    return;",
   "  }",
-  "  const rootDir = resolve(backupDir, '..', '..', '..');",
+  "  const rootDir = plan.rootDir || resolve(backupDir, '..', '..', '..');",
   "  let manifest = { replaced: [], added: marker.addedFiles || [] };",
   "  try { manifest = JSON.parse(readFileSync(join(backupDir, 'manifest.json'), 'utf8')); } catch {}",
   "  for (const relative of manifest.replaced || []) {",
