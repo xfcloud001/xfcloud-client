@@ -39,7 +39,7 @@
             返回控制台
           </button>
         </div>
-        <form id="connectForm" class="login-form">
+        <form id="connectForm" class="login-form" autocomplete="off">
           <h2>连接服务器</h2>
           <p>登录客户端控制台</p>
           <div class="field">
@@ -62,7 +62,8 @@
               name="username"
               type="text"
               placeholder="6 位数字 ID 或注册邮箱"
-              autocomplete="username"
+              autocomplete="off"
+              autocapitalize="off"
               spellcheck="false"
               required
             />
@@ -74,7 +75,7 @@
               id="password"
               name="password"
               type="password"
-              autocomplete="current-password"
+              autocomplete="off"
               required
             />
           </div>

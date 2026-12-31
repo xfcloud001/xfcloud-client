@@ -502,6 +502,13 @@ function renderNodePorts() {
 function accessCellMarkup(proxy) {
   const isDomain = proxy.type === "http" || proxy.type === "https";
   if (isDomain) {
+    // 0.10.3.0：vhost 端口按节点独立——非标准端口（http≠80 / https≠443）时在地址中带端口展示与复制。
+    const nodeEntry = currentNodeEntry(proxy.node || "master");
+    const vhostPort = nodeEntry?.vhost
+      ? Number(proxy.type === "http" ? nodeEntry.vhost.httpPort : nodeEntry.vhost.httpsPort) || 0
+      : 0;
+    const standardPort = proxy.type === "http" ? 80 : 443;
+    const portSuffix = vhostPort && vhostPort !== standardPort ? `:${vhostPort}` : "";
     return `<div class="domain-chip-list">${(proxy.domains || [])
       .map(
         (domain) => `
@@ -510,10 +517,11 @@ function accessCellMarkup(proxy) {
         class="port-chip port-copy-chip"
         data-copy-domain="${escapeHtml(domain)}"
         data-proxy-scheme="${proxy.type}"
-        title="点击复制 ${proxy.type}://${escapeHtml(domain)}"
+        data-access-port="${portSuffix}"
+        title="点击复制 ${proxy.type}://${escapeHtml(domain)}${portSuffix}"
         aria-label="复制域名访问地址"
       >
-        ${escapeHtml(domain)}
+        ${escapeHtml(domain)}${portSuffix ? `<span class="mono">${portSuffix}</span>` : ""}
         <i data-lucide="copy" class="icon copy-hint"></i>
       </button>`,
       )
@@ -920,21 +928,54 @@ function openProxyDialog(proxy = null, nodeKey = null) {
   $("#proxyNodeName").textContent = nodeLabel(
     currentNodeEntry(dialogNode) || { name: dialogNode, label: dialogNode },
   );
-  // 0.9.3：未获 HTTP/HTTPS 授权时置灰域名隧道选项。
+  // 0.9.3：未获 HTTP/HTTPS 授权时置灰域名隧道选项；0.10.3.0：叠加按节点授权；
+  // 0.10.3.2：节点未开启对应 vhost 端口（httpPort/httpsPort=0，通常是 80/443 被其他服务占用）时同样置灰。
   const httpAllowed = Boolean(state.user?.httpAllowed);
+  const dialogNodeEntry = currentNodeEntry(dialogNode);
+  const nodeVhost = dialogNodeEntry?.vhost || null;
+  const nodeVhostAllowed = nodeVhost ? nodeVhost.allowed !== false : true;
+  const nodeLabelText = nodeLabel(dialogNodeEntry || { name: dialogNode, label: dialogNode });
+  // 返回该协议在当前节点不可用的原因（null = 可用）。
+  const domainBlockReason = (scheme) => {
+    if (!httpAllowed) return "未授权";
+    if (!nodeVhostAllowed) return "本节点未授权";
+    if (nodeVhost) {
+      const port = scheme === "http" ? Number(nodeVhost.httpPort) || 0 : Number(nodeVhost.httpsPort) || 0;
+      if (port === 0) return "本节点未开启";
+    }
+    return null;
+  };
   const typeSelect = $("#proxyType");
   for (const option of typeSelect.options) {
     if (option.value === "http" || option.value === "https") {
-      option.disabled = !httpAllowed;
+      const reason = domainBlockReason(option.value);
+      option.disabled = reason !== null;
       option.textContent = `${option.value === "http" ? "HTTP" : "HTTPS"}（域名）${
-        httpAllowed ? "" : " · 未授权"
+        reason ? ` · ${reason}` : ""
       }`;
     }
   }
-  $("#proxyTypeHint").classList.toggle("hidden", httpAllowed);
+  const httpReason = domainBlockReason("http");
+  const httpsReason = domainBlockReason("https");
+  const typeHint = $("#proxyTypeHint");
+  let hintText = "";
+  if (!httpAllowed) {
+    hintText = "HTTP/HTTPS 域名隧道需管理员授权后可用。";
+  } else if (!nodeVhostAllowed) {
+    hintText = `当前账号的 HTTP/HTTPS 隧道未授权到节点「${nodeLabelText}」，请联系管理员调整授权节点。`;
+  } else if (nodeVhost && httpReason && httpsReason) {
+    hintText = `节点「${nodeLabelText}」未开启 HTTP/HTTPS 隧道端口（80/443 可能被其他服务占用），请更换节点或联系管理员。`;
+  } else if (httpReason) {
+    hintText = `节点「${nodeLabelText}」未开启 HTTP 隧道端口，可选择 HTTPS 或更换节点。`;
+  } else if (httpsReason) {
+    hintText = `节点「${nodeLabelText}」未开启 HTTPS 隧道端口，可选择 HTTP 或更换节点。`;
+  }
+  typeHint.textContent = hintText;
+  typeHint.classList.toggle("hidden", !httpReason && !httpsReason);
   const initialType = proxy?.type || "tcp";
-  typeSelect.value =
-    !httpAllowed && (initialType === "http" || initialType === "https") ? "tcp" : initialType;
+  const initialBlocked =
+    (initialType === "http" || initialType === "https") && domainBlockReason(initialType) !== null;
+  typeSelect.value = initialBlocked ? "tcp" : initialType;
   $("#localIP").value = proxy?.localIP || "127.0.0.1";
   $("#localPort").value = proxy?.localPort || "";
   $("#remotePort").value = proxy?.remotePort || "";
@@ -1365,6 +1406,11 @@ function showDisconnectView() {
 function openLoginView() {
   // 进入登录流程：后续状态轮询保持登录页，登录成功或返回控制台时结束流程。
   loginFlowActive = true;
+  // 0.10.5.0：不保留/预填账号与密码（浏览器自动填充也已通过 autocomplete=off 关闭）。
+  const usernameInput = $("#username");
+  if (usernameInput) usernameInput.value = "";
+  const passwordInput = $("#password");
+  if (passwordInput) passwordInput.value = "";
   render();
   loadServerDirectory();
 }
@@ -2140,7 +2186,10 @@ async function copyAccessChip(event) {
   };
   const domainTarget = event.target.closest("[data-copy-domain]");
   if (domainTarget) {
-    const address = `${domainTarget.dataset.proxyScheme}://${domainTarget.dataset.copyDomain}`;
+    // 0.10.3.0：承载节点 vhost 为非标准端口时，复制地址带端口。
+    const address = `${domainTarget.dataset.proxyScheme}://${domainTarget.dataset.copyDomain}${
+      domainTarget.dataset.accessPort || ""
+    }`;
     try {
       await copyText(address);
     } catch (error) {

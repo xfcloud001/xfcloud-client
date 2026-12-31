@@ -207,6 +207,9 @@ function validateImportGraph(files, paths) {
   for (const file of files) {
     const path = normalizePackagePath(file.path);
     if (!/\.(js|mjs|cjs)$/i.test(path)) continue;
+    // 0.10.5.0：压缩后的第三方浏览器脚本（如本地化的 lucide.min.js）不是 Node 模块，
+    // 其中的字符串可能被误判为 import 语句，跳过导入图校验。
+    if (/\.min\.js$/i.test(path)) continue;
     const content = file.data.toString("utf8");
     let match;
     while ((match = importPattern.exec(content)) !== null) {

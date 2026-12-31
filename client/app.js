@@ -247,6 +247,8 @@ function defaultState() {
     session: null,
     proxies: [],
     ownerUsername: null,
+    // 0.10.5.0 fix：换账号时按 ownerKey 隔离旧映射（之前未持久化导致重启后切换账号旧映射残留）。
+    ownerKey: null,
     customFrpcConfig: "",
     customFrpcDesired: false,
     // 0.10.2.8：信息中心——服务端公告缓存、公告已读 id、本地消息已读时间（随加密状态持久化）。
@@ -318,6 +320,13 @@ function loadState() {
       plaintextStateLeftover: legacyPlaintextLeftover,
       ownerUsername:
         parsed.ownerUsername || session?.user?.username || null,
+      // 0.10.5.0 fix：ownerKey 持久化（旧版本未保存时回退为 ownerUsername）。
+      ownerKey:
+        typeof parsed.ownerKey === "string" && parsed.ownerKey
+          ? parsed.ownerKey
+          : typeof parsed.ownerUsername === "string" && parsed.ownerUsername
+            ? parsed.ownerUsername
+            : null,
       // 未登录时由用户自行填写的 frpc 配置文件（TOML 原文），及期望运行状态。
       customFrpcConfig: typeof parsed.customFrpcConfig === "string" ? parsed.customFrpcConfig : "",
       customFrpcDesired: Boolean(parsed.customFrpcDesired),
@@ -522,9 +531,20 @@ function normalizeProxy(input, existingId = null) {
   const nodeName = String(input.node || "").trim() || state.session.selectedNode || "master";
   const nodeEntry = nodes.find((node) => node.name === nodeName) || null;
   if (nodes.length && !nodeEntry) throw new Error("节点不存在或未授权该节点");
-  // 0.10.0.2：节点+端口二维授权——HTTP/HTTPS 仅主节点；远程端口按归属节点的授权段校验。
-  if ((type === "http" || type === "https") && nodeEntry && !nodeEntry.isMaster) {
-    throw new Error("HTTP/HTTPS 域名隧道仅主节点支持，请切换到主节点后创建");
+  // 0.10.3.0：HTTP/HTTPS 按节点授权——服务端下发 vhost.allowed（用户授权节点列表为空=全部节点）。
+  // 注意：vhost 端口为 0（节点暂未开启 80/443）只在 UI 置灰提示，不在此硬拦截——
+  // 允许管理员先配置映射后开启 vhost；真正的边界在服务端 frps 插件 NewProxy 校验。
+  // 旧服务端无 vhost 字段时回退到原「仅主节点」限制。
+  if (type === "http" || type === "https") {
+    const vhostInfo = nodeEntry?.vhost;
+    if (vhostInfo) {
+      if (vhostInfo.allowed === false) {
+        const label = nodeEntry?.label || nodeEntry?.name || nodeName;
+        throw new Error(`HTTP/HTTPS 隧道未授权到节点「${label}」，请联系管理员调整授权节点`);
+      }
+    } else if (nodeEntry && !nodeEntry.isMaster) {
+      throw new Error("HTTP/HTTPS 域名隧道仅主节点支持，请切换到主节点后创建");
+    }
   }
   const ranges = sessionRangesFor(nodeEntry);
   const rangesText = nodeEntry ? nodeEntry.rangesText : user.portRangesText;
@@ -820,135 +840,147 @@ class FrpcSupervisor {
     this.desired = true;
     this.authorizationPaused = false;
     clearTimeout(this.restartTimer);
+    // 0.10.5.0 fix：start 期间加锁，避免 scheduleStartRetry 与 restart() 并发进入 spawn 造成双 frpc 进程。
+    if (this.starting) return;
     if (this.process) return;
-    if (!existsSync(FRPC_BIN)) {
-      this.state = "missing";
-      this.appendLog(`[${this.key}] frpc binary not found: ${FRPC_BIN}`);
-      pushRuntimeMessage(
-        "error",
-        "frpc 内核缺失，隧道无法启动，请在设置中重新安装 frpc 内核",
-      );
-      return;
-    }
-    if (state.session) {
-      // session 可能存在但缺 user（异常状态文件/旧版本数据），必须判空避免启动崩溃。
-      const u = state.session?.user;
-      // 0.9.3：未激活（activated===false / mustChangePassword / expiresAt 为空）或过期/停用账户禁止启动 frpc。
-      if (
-        u &&
-        (u.mustChangePassword ||
-          u.activated === false ||
-          !u.enabled ||
-          (u.expiresAt == null && u.activated !== true) ||
-          isExpired(u.expiresAt))) {
-        // 待激活（首次登录未改密）账户禁止启动 frpc，必须先完成激活。
-        this.state = "unauthorized";
-        this.authorizationPaused = true;
+    this.starting = true;
+    try {
+      if (!existsSync(FRPC_BIN)) {
+        this.state = "missing";
+        this.appendLog(`[${this.key}] frpc binary not found: ${FRPC_BIN}`);
         pushRuntimeMessage(
-          "warn",
-          "账号待激活、已停用或已过期，frpc 暂停运行，请在激活/续期后重试",
+          "error",
+          "frpc 内核缺失，隧道无法启动，请在设置中重新安装 frpc 内核",
         );
         return;
       }
-    } else if (!String(state.customFrpcConfig || "").trim()) {
-      // 未登录且未填写自定义配置：保持停止，等待用户在设置中填写配置文件。
-      this.state = "stopped";
-      return;
-    }
-
-    const configPath = this.configPath;
-    let config;
-    try {
-      config = configText(this.key);
-    } catch (error) {
-      this.appendLog(`[${this.key}] ${error.message}`);
-      pushRuntimeMessage("error", `[${this.key}] frpc 配置生成失败：${error.message}`);
-      this.state = "error";
-      this.scheduleStartRetry();
-      return;
-    }
-    // 0.9.3：HTTP/HTTPS 授权被收回后，域名隧道不写入配置并给出明确提示（仅主节点承载）。
-    if (state.session?.user && state.session.user.httpAllowed === false) {
-      const skipped = state.proxies.filter(
-        (item) =>
-          item.enabled &&
-          (item.type === "http" || item.type === "https") &&
-          (item.node || "master") === this.key,
-      );
-      if (skipped.length) {
-        this.appendLog(
-          `[${this.key}] 当前账号未开通 HTTP/HTTPS 隧道权限，${skipped.length} 条域名隧道未写入配置，请联系管理员授权`,
-        );
-      }
-    }
-    const generation = ++this.configGeneration;
-    try {
-      writeFileSync(configPath, config, { mode: 0o600 });
-    } catch (error) {
-      this.appendLog(`[${this.key}] ${error.message}`);
-      pushRuntimeMessage("error", `[${this.key}] frpc 配置写入失败：${error.message}`);
-      this.state = "error";
-      this.scheduleStartRetry();
-      return;
-    }
-    try {
-      this.process = spawn(FRPC_BIN, ["-c", configPath], {
-        cwd: RUNTIME_DIR,
-        windowsHide: true,
-      });
-    } catch (error) {
-      this.appendLog(`[${this.key}] ${error.message}`);
-      pushRuntimeMessage("error", `[${this.key}] frpc 进程创建失败：${error.message}`);
-      this.state = "error";
-      this.process = null;
-      this.scheduleStartRetry();
-      return;
-    }
-    this.state = "starting";
-    this.startedAt = new Date().toISOString();
-    this.process.stdout.on("data", (chunk) => this.appendLog(chunk));
-    this.process.stderr.on("data", (chunk) => this.appendLog(chunk));
-    this.process.once("spawn", () => {
-      this.state = "running";
-      // 0.9.3：frpc 启动时已将配置读入内存，延迟 1s 删除明文配置文件，规避读取竞态；
-      // 代际校验避免重启窗口内旧定时器误删新配置；删除失败保留 0600 文件并告警。
-      setTimeout(() => {
-        if (generation !== this.configGeneration) return;
-        if (!removeRuntimeConfig(configPath)) {
-          this.appendLog(
-            `[${this.key}] 警告：明文配置 ${configPath} 暂无法删除（文件被占用），已保留为 0600 仅本机可读文件，客户端重启后将再次清理`,
-          );
-        }
-      }, 1_000);
-    });
-    this.process.once("error", (error) => {
-      this.appendLog(`[${this.key}] ${error.message}`);
-      pushRuntimeMessage("error", `[${this.key}] frpc 进程异常：${error.message}`);
-      this.state = "error";
-    });
-    this.process.once("exit", (code, signal) => {
-      this.appendLog(`[${this.key}] frpc exited code=${code} signal=${signal}`);
-      this.process = null;
-      if (this.authorizationPaused) {
-        this.state = "unauthorized";
-        return;
-      }
-      this.state = "stopped";
-      if (this.desired) {
-        // 配置变更主动重启：旧进程已退出，立即以新配置 spawn；崩溃自愈保留 2s 延时。
-        const planned = this.immediateRestart;
-        const delay = planned ? 0 : 2_000;
-        this.immediateRestart = false;
-        // 0.10.2.8：非主动重启的退出视为异常崩溃，透出信息中心消息。
-        if (!planned) {
+      if (state.session) {
+        // session 可能存在但缺 user（异常状态文件/旧版本数据），必须判空避免启动崩溃。
+        const u = state.session?.user;
+        // 0.9.3：未激活（activated===false / mustChangePassword / expiresAt 为空）或过期/停用账户禁止启动 frpc。
+        if (
+          u &&
+          (u.mustChangePassword ||
+            u.activated === false ||
+            !u.enabled ||
+            (u.expiresAt == null && u.activated !== true) ||
+            isExpired(u.expiresAt))) {
+          // 待激活（首次登录未改密）账户禁止启动 frpc，必须先完成激活。
+          this.state = "unauthorized";
+          this.authorizationPaused = true;
           pushRuntimeMessage(
-            "error",
-            `[${this.key}] frpc 进程意外退出（code=${code} signal=${signal}），正在自动重启`,
+            "warn",
+            "账号待激活、已停用或已过期，frpc 暂停运行，请在激活/续期后重试",
+          );
+          return;
+        }
+      } else if (!String(state.customFrpcConfig || "").trim()) {
+        // 未登录且未填写自定义配置：保持停止，等待用户在设置中填写配置文件。
+        this.state = "stopped";
+        return;
+      }
+
+      const configPath = this.configPath;
+      let config;
+      try {
+        config = configText(this.key);
+      } catch (error) {
+        this.appendLog(`[${this.key}] ${error.message}`);
+        pushRuntimeMessage("error", `[${this.key}] frpc 配置生成失败：${error.message}`);
+        this.state = "error";
+        this.scheduleStartRetry();
+        return;
+      }
+      // 0.9.3：HTTP/HTTPS 授权被收回后，域名隧道不写入配置并给出明确提示（仅主节点承载）。
+      if (state.session?.user && state.session.user.httpAllowed === false) {
+        const skipped = state.proxies.filter(
+          (item) =>
+            item.enabled &&
+            (item.type === "http" || item.type === "https") &&
+            (item.node || "master") === this.key,
+        );
+        if (skipped.length) {
+          this.appendLog(
+            `[${this.key}] 当前账号未开通 HTTP/HTTPS 隧道权限，${skipped.length} 条域名隧道未写入配置，请联系管理员授权`,
           );
         }
-        this.restartTimer = setTimeout(() => this.start(), delay);
       }
-    });
+      const generation = ++this.configGeneration;
+      try {
+        writeFileSync(configPath, config, { mode: 0o600 });
+      } catch (error) {
+        this.appendLog(`[${this.key}] ${error.message}`);
+        pushRuntimeMessage("error", `[${this.key}] frpc 配置写入失败：${error.message}`);
+        this.state = "error";
+        this.scheduleStartRetry();
+        return;
+      }
+      try {
+        this.process = spawn(FRPC_BIN, ["-c", configPath], {
+          cwd: RUNTIME_DIR,
+          windowsHide: true,
+        });
+      } catch (error) {
+        this.appendLog(`[${this.key}] ${error.message}`);
+        pushRuntimeMessage("error", `[${this.key}] frpc 进程创建失败：${error.message}`);
+        this.state = "error";
+        this.process = null;
+        this.scheduleStartRetry();
+        return;
+      }
+      this.state = "starting";
+      this.startedAt = new Date().toISOString();
+      this.process.stdout.on("data", (chunk) => this.appendLog(chunk));
+      this.process.stderr.on("data", (chunk) => this.appendLog(chunk));
+      this.process.once("spawn", () => {
+        this.state = "running";
+        // 0.9.3：frpc 启动时已将配置读入内存，延迟 1s 删除明文配置文件，规避读取竞态；
+        // 代际校验避免重启窗口内旧定时器误删新配置；删除失败保留 0600 文件并告警。
+        setTimeout(() => {
+          if (generation !== this.configGeneration) return;
+          if (!removeRuntimeConfig(configPath)) {
+            this.appendLog(
+              `[${this.key}] 警告：明文配置 ${configPath} 暂无法删除（文件被占用），已保留为 0600 仅本机可读文件，客户端重启后将再次清理`,
+            );
+          }
+        }, 1_000);
+      });
+      this.process.once("error", (error) => {
+        this.appendLog(`[${this.key}] ${error.message}`);
+        pushRuntimeMessage("error", `[${this.key}] frpc 进程异常：${error.message}`);
+        this.state = "error";
+      });
+      this.process.once("exit", (code, signal) => {
+        this.appendLog(`[${this.key}] frpc exited code=${code} signal=${signal}`);
+        this.process = null;
+        this.starting = false;
+        if (this.authorizationPaused) {
+          this.state = "unauthorized";
+          return;
+        }
+        // 0.10.5.0 fix：exit 回调不要覆盖 error/missing 等终态（避免刚 spawn 失败就被改写为 stopped）。
+        if (this.state === "error" || this.state === "missing") {
+          return;
+        }
+        this.state = "stopped";
+        if (this.desired) {
+          // 配置变更主动重启：旧进程已退出，立即以新配置 spawn；崩溃自愈保留 2s 延时。
+          const planned = this.immediateRestart;
+          const delay = planned ? 0 : 2_000;
+          this.immediateRestart = false;
+          // 0.10.2.8：非主动重启的退出视为异常崩溃，透出信息中心消息。
+          if (!planned) {
+            pushRuntimeMessage(
+              "error",
+              `[${this.key}] frpc 进程意外退出（code=${code} signal=${signal}），正在自动重启`,
+            );
+          }
+          this.restartTimer = setTimeout(() => this.start(), delay);
+        }
+      });
+    } finally {
+      this.starting = false;
+    }
   }
 
   stop() {
@@ -1677,7 +1709,8 @@ const staticFiles = new Map([
   ["/", join(ROOT, "client", "public", "index.html")],
   ["/app.js", join(ROOT, "client", "public", "app.js")],
   ["/assets/style.css", join(ROOT, "shared", "style.css")],
-  ["/favicon.svg", join(ROOT, "shared", "favicon.svg")],
+  ["/assets/lucide.min.js", join(ROOT, "shared", "lucide.min.js.txt")],
+  ["/favicon.svg", join(ROOT, "shared", "favicon-client.svg")],
 ]);
 
 function serveStatic(res, pathname) {
@@ -1694,11 +1727,21 @@ function serveStatic(res, pathname) {
       ? Buffer.from(renderHtmlWithIncludes(file), "utf8")
       : readFileSync(file);
   res.writeHead(200, {
-    "Content-Type": types[extname(file)] || "application/octet-stream",
+    "Content-Type":
+      pathname === "/assets/lucide.min.js"
+        ? "text/javascript; charset=utf-8"
+        : types[extname(file)] || "application/octet-stream",
     "Content-Length": body.length,
     "Cache-Control": pathname === "/" ? "no-store" : "public, max-age=300",
+    "X-Content-Type-Options": "nosniff",
+    // 0.10.5.0 fix：飞牛 fnOS 通过应用中心 iframe 嵌入客户端 Web 界面（见 app/ui/config 的 "type": "iframe"），
+    // X-Frame-Options 必须允许同源嵌入，iframe 父页面为 fnOS 控制面时通过 SAMEORIGIN 放行即可。
+    // server/license 无此需求，仍保持 DENY。
+    "X-Frame-Options": "SAMEORIGIN",
+    "Referrer-Policy": "same-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
     "Content-Security-Policy":
-      "default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self'; img-src 'self' data:; connect-src 'self'",
+      "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'self'; base-uri 'self'; form-action 'self'; object-src 'none'",
   });
   res.end(body);
   return true;
@@ -1752,11 +1795,14 @@ async function handleApi(req, res, url) {
   }
   if (pathname === "/api/disconnect" && req.method === "POST") {
     frpc.stop();
+    let logoutWarning = "";
     if (state.session) {
       try {
         await remoteFetch("/api/client/logout", { method: "POST" });
       } catch {
-        // Local logout must still complete when the server is unreachable.
+        // 0.10.5.0 fix：服务端不可达时本地仍登出，但提示用户 token 在服务端未吊销
+        // （token 默认有效期内若被捕获仍可在其他设备重放，需等联网后再登出一次或等 token 过期）。
+        logoutWarning = "服务端暂时不可达，本地已退出登录；token 在服务端尚未吊销，恢复网络后建议重新登录再退出一次";
       }
     }
     state.session = null;
@@ -1769,7 +1815,9 @@ async function handleApi(req, res, url) {
     if (state.customFrpcDesired && String(state.customFrpcConfig || "").trim()) {
       frpc.start();
     }
-    sendJson(res, 200, browserState(req));
+    const response = browserState(req);
+    if (logoutWarning) response.logoutWarning = logoutWarning;
+    sendJson(res, 200, response);
     return true;
   }
   if (pathname === "/api/refresh" && req.method === "POST") {

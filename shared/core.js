@@ -285,12 +285,26 @@ export function normalizeDomains(value) {
   return result;
 }
 
+function isTrustedProxyAddress(address) {
+  if (process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true") return true;
+  return address === "127.0.0.1" || address === "::1";
+}
+
 export function requestIp(req) {
-  const forwarded = req?.headers?.["x-forwarded-for"];
-  return String(forwarded || req?.socket?.remoteAddress || "")
-    .split(",")[0]
+  const remote = String(req?.socket?.remoteAddress || "")
     .trim()
     .replace(/^::ffff:/, "");
+  // 0.10.5.0：仅本机反代或显式 TRUST_PROXY 时才采信 X-Forwarded-For，
+  // 防止公网客户端伪造该头绕过登录限流 / 污染审计 IP。
+  if (isTrustedProxyAddress(remote)) {
+    const forwarded = req?.headers?.["x-forwarded-for"];
+    const first = String(forwarded || "")
+      .split(",")[0]
+      .trim()
+      .replace(/^::ffff:/, "");
+    if (first) return first;
+  }
+  return remote;
 }
 
 /**
