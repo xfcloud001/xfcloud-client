@@ -10,6 +10,7 @@
     "start:license": "node --experimental-sqlite license/app.js",
     "download:frp": "node scripts/download-frp.mjs",
     "build:deploy": "node scripts/build-deploy.mjs",
+    "build:win-exe": "node packaging/windows/build-windows-exe.mjs",
     "test": "node --test --test-concurrency=1"
   },
   "engines": {
